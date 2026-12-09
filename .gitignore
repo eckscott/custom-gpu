@@ -29,3 +29,22 @@ xelab.pb
 *.out
 clockInfo.txt
 project_text.txt
+/simt-proc/build/ddr/
+/simt-proc/programs/*.mem
+
+# Local MIG output products and the generated Nexys 4 DDR example project
+/ip/mig_7series_0/
+/ip/managed_ip_project/
+/ip/ip_user_files/
+/ip/example_design/
+/ip/logs/
+
+# Questa creates these beside the simulation scripts.
+/ip/work/
+/ip/questa.ini
+/ip/transcript
+/ip/*.wlf
+/simt-proc/work/
+/simt-proc/questa.ini
+/simt-proc/transcript
+/simt-proc/*.wlf
