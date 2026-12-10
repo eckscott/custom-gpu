@@ -102,7 +102,7 @@ clean_example:
 clean: clean_ip clean_example
 	rm -rf work .Xil xsim.dir .wsdata
 	rm -f *.mti *.mpf *.wlf transcript questa.ini *.log *.dcp *clockInfo.txt \
-	    *.bit *.rpt *.jou *.bak .nfs* *.mem *.str tight_setup_hold_pins.txt *.pb *.wdb
+	    *.bit *.rpt *.jou *.bak .nfs* *.str tight_setup_hold_pins.txt *.pb *.wdb
 	cd ../ip && rm -rf work .Xil xsim.dir .wsdata
 	cd ../ip && rm -f *.mti *.mpf *.wlf transcript questa.ini *.log *.dcp *clockInfo.txt \
 	    *.bit *.rpt *.jou *.bak .nfs* *.mem *.str tight_setup_hold_pins.txt *.pb *.wdb

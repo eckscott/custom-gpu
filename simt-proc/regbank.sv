@@ -14,23 +14,63 @@ module regbank (
     input  logic [31:0] wr_data,
     output logic [31:0] rs1_data, rs2_data
 );
-    (* ram_style = "block" *) logic [31:0] registers [0:127];
 
-    // The lane initializes one address per clock through the normal write port.
-    // Each warp's x0 reads zero. A matching write supplies the new operand.
-    // Both operands hold between enabled reads.
+    (* ram_style = "block" *)
+    logic [31:0] registers_a [0:127];
+
+    (* ram_style = "block" *)
+    logic [31:0] registers_b [0:127];
+
+    logic [31:0] ram_rs1, ram_rs2;
+    logic        valid_write;
+
+    assign valid_write = wr_en && wr_addr[4:0] != 0;
+
+    // BRAM A
+    always_ff @(posedge clk) begin
+        if (valid_write)
+            registers_a[wr_addr] <= wr_data;
+
+        if (rd_en)
+            ram_rs1 <= registers_a[rs1_addr];
+    end
+
+    // BRAM B
+    always_ff @(posedge clk) begin
+        if (valid_write)
+            registers_b[wr_addr] <= wr_data;
+
+        if (rd_en)
+            ram_rs2 <= registers_b[rs2_addr];
+    end
+
+    // Registered forwarding and x0 control
+    logic        rs1_zero, rs2_zero;
+    logic        rs1_forward, rs2_forward;
+    logic [31:0] forward_data;
+
     always_ff @(posedge clk) begin
         if (rd_en) begin
-            rs1_data <= rs1_addr[4:0] == 0 ? 32'b0 : registers[rs1_addr];
-            rs2_data <= rs2_addr[4:0] == 0 ? 32'b0 : registers[rs2_addr];
-        end
+            rs1_zero <= rs1_addr[4:0] == 0;
+            rs2_zero <= rs2_addr[4:0] == 0;
 
-        if (wr_en && wr_addr[4:0] != 0) begin
-            registers[wr_addr] <= wr_data;
-            if (rd_en && rs1_addr == wr_addr)
-                rs1_data <= wr_data;
-            if (rd_en && rs2_addr == wr_addr)
-                rs2_data <= wr_data;
+            rs1_forward <= valid_write &&
+                           rs1_addr == wr_addr;
+
+            rs2_forward <= valid_write &&
+                           rs2_addr == wr_addr;
+
+            forward_data <= wr_data;
         end
     end
+
+    // Operand selection outside BRAM
+    assign rs1_data = rs1_zero    ? 32'b0 :
+                      rs1_forward ? forward_data :
+                                    ram_rs1;
+
+    assign rs2_data = rs2_zero    ? 32'b0 :
+                      rs2_forward ? forward_data :
+                                    ram_rs2;
+
 endmodule

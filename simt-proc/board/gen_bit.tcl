@@ -132,3 +132,4 @@ report_utilization -file project_utilization.rpt
 report_clock_interaction -file clocks.rpt
 report_drc -file drc.rpt
 write_bitstream -force project.bit
+write_checkpoint -force project.dcp
