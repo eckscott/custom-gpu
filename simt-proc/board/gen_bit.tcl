@@ -128,6 +128,7 @@ route_design
 report_timing_summary -max_paths 10 -report_unconstrained -file timing.rpt \
     -warn_on_violation
 report_utilization -hierarchical -file utilization.rpt
+report_utilization -file project_utilization.rpt
 report_clock_interaction -file clocks.rpt
 report_drc -file drc.rpt
 write_bitstream -force project.bit

@@ -57,12 +57,19 @@ module project_top #(
     logic [3:0][31:0] resolve_pc;
     logic [4:0] wb_rd;
 
-    logic [3:0][3:0][31:0] thread_pc, next_pc, busy, next_busy;
+    logic [3:0][3:0][31:0] thread_pc, next_pc;
     logic [3:0][3:0] live, control_pending, eligible_lanes, group_mask;
     logic [3:0][3:0] issued_lanes, resolved_lanes;
+    logic [3:0][1:0] pair_valid;
+    logic [3:0][1:0][31:0] pair_pc;
     logic [3:0][31:0] candidate_pc;
     logic [3:0] buffer_valid, next_buffer_valid, current_entry, ready_warps;
     logic [3:0] illegal, data_blocked;
+
+    // Each warp bank holds one 32-bit register scoreboard per lane.
+    logic [NUM_LANES-1:0][31:0] busy [0:NUM_WARPS-1];
+    logic [NUM_WARPS-1:0][31:0] warp_set_mask, warp_clear_mask;
+    logic [NUM_WARPS-1:0] bank_empty;
 
     // Each decoded buffer belongs to one warp and loads with its returning ROM word.
     logic [3:0][31:0] buffer_pc, buffer_imm;
@@ -91,7 +98,7 @@ module project_top #(
     logic [31:0] fetched_word, fetch_pc;
     logic [1:0] issue_rr, fetch_rr, fetch_warp;
     logic [3:0] fetchable;
-    logic fetch_fire, fetch_pending, fill_matches, refill_on_issue;
+    logic fetch_fire, fetch_pending, fill_matches;
     logic [1:0] fetch_tag_warp;
     logic [31:0] fetch_tag_pc;
 
@@ -175,7 +182,7 @@ module project_top #(
     always_ff @(posedge clk) begin
         if (rst)
             kernel_done <= 1'b0;
-        else if (run_enable && live == '0 && control_pending == '0 && busy == '0 &&
+        else if (run_enable && live == '0 && control_pending == '0 && (&bank_empty) &&
                  buffer_valid == '0 && !fetch_pending && pipeline_empty)
             kernel_done <= 1'b1;
     end
@@ -186,33 +193,39 @@ module project_top #(
 
     assign eligible_lanes = live & ~control_pending;
 
-    // Find each warp's lowest eligible PC, then include every lane at that PC.
+    // Compare lanes 0/1 and 2/3 in parallel, then compare the valid pair winners.
     always_comb begin
         candidate_pc = '1;
         group_mask = '0;
         for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1) begin
-            for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
-                if (eligible_lanes[warp][lane] &&
-                    thread_pc[warp][lane] < candidate_pc[warp])
-                    candidate_pc[warp] = thread_pc[warp][lane];
+            pair_valid[warp][0] = |eligible_lanes[warp][1:0];
+            pair_valid[warp][1] = |eligible_lanes[warp][3:2];
+            pair_pc[warp][0] = thread_pc[warp][1];
+            pair_pc[warp][1] = thread_pc[warp][3];
+            if (eligible_lanes[warp][0] && (!eligible_lanes[warp][1] ||
+                thread_pc[warp][0] < thread_pc[warp][1]))
+                pair_pc[warp][0] = thread_pc[warp][0];
+            if (eligible_lanes[warp][2] && (!eligible_lanes[warp][3] ||
+                thread_pc[warp][2] < thread_pc[warp][3]))
+                pair_pc[warp][1] = thread_pc[warp][2];
+
+            if (pair_valid[warp][0] && (!pair_valid[warp][1] ||
+                pair_pc[warp][0] < pair_pc[warp][1]))
+                candidate_pc[warp] = pair_pc[warp][0];
+            else if (pair_valid[warp][1])
+                candidate_pc[warp] = pair_pc[warp][1];
+
             for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
                 group_mask[warp][lane] = eligible_lanes[warp][lane] &&
                                          thread_pc[warp][lane] == candidate_pc[warp];
         end
     end
 
-    assign sequential_pc = issue_pc + 32'd4;
-    assign refill_on_issue = issue_fire && !issue_is_control &&
-                             !issue_is_ebreak && (sequential_pc >> 2) < IMEM_WORDS;
-
-    // An ordinary issue frees a buffer and supplies the next sequential fetch PC.
-    // Avoid refetching a warp while its previous word is returning from the ROM.
+    // Fetch only for an empty buffer with eligible lanes and no outstanding tag.
     always_comb begin
         fetchable = '0;
         for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
             fetchable[warp] = !buffer_valid[warp] && (|group_mask[warp]);
-        if (refill_on_issue)
-            fetchable[issue_warp] = 1'b1;
         if (fetch_pending)
             fetchable[fetch_tag_warp] = 1'b0;
     end
@@ -228,8 +241,7 @@ module project_top #(
         endcase
     end
 
-    assign fetch_pc = (refill_on_issue && fetch_warp == issue_warp) ?
-                      sequential_pc : candidate_pc[fetch_warp];
+    assign fetch_pc = candidate_pc[fetch_warp];
     assign fetch_fire = run_enable && !(|illegal) && (|fetchable);
 
     // Synthesis initializes the shared instruction ROM from the assembled words.
@@ -467,10 +479,11 @@ module project_top #(
     // Warp scheduling and register scoreboard
     //////////////////////////////////////////////////////////////////////
 
-    // Test the full equal-PC group for RAW and WAW hazards.
+    // Check each registered bank for completion and its equal-PC group for hazards.
     always_comb begin
         data_blocked = '0;
         for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1) begin
+            bank_empty[warp] = busy[warp] == '0;
             for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
                 if (group_mask[warp][lane] &&
                     ((buffer_uses_rs1[warp] && busy[warp][lane][buffer_rs1[warp]]) ||
@@ -509,7 +522,8 @@ module project_top #(
         endcase
     end
 
-    assign issue_pc = candidate_pc[issue_warp];
+    assign issue_pc = buffer_pc[issue_warp];
+    assign sequential_pc = issue_pc + 32'd4;
     assign issue_mask = group_mask[issue_warp];
     assign issue_is_control = buffer_is_control[issue_warp];
     assign issue_is_ebreak = buffer_is_ebreak[issue_warp];
@@ -574,24 +588,31 @@ module project_top #(
                                (issue_is_control ? issued_lanes : '0);
     end
 
-    // Merge actual WB clears and new issue reservations in their own contexts.
+    // Decode issue and writeback destinations for each warp independently.
     always_comb begin
-        next_busy = busy;
-        for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1) begin
-            if (wb_valid && wb_mask[lane])
-                next_busy[wb_warp][lane][wb_rd] = 1'b0;
-            if (issue_fire && issue_mask[lane] &&
-                issue_writes_rd && issue_rd != 0)
-                next_busy[issue_warp][lane][issue_rd] = 1'b1;
+        warp_set_mask = '0;
+        warp_clear_mask = '0;
+        for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1) begin
+            if (issue_fire && issue_writes_rd && issue_rd != 0 &&
+                issue_warp == warp[1:0])
+                warp_set_mask[warp] = 32'b1 << issue_rd;
+            if (wb_valid && wb_warp == warp[1:0])
+                warp_clear_mask[warp] = 32'b1 << wb_rd;
         end
     end
 
-    // Scoreboard decisions always use the busy bits registered before issue.
+    // Each lane clears completed writes and gives a new reservation priority.
     always_ff @(posedge clk) begin
-        if (rst)
-            busy <= '0;
-        else
-            busy <= next_busy;
+        if (rst) begin
+            for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+                busy[warp] <= '0;
+        end else begin
+            for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+                for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
+                    busy[warp][lane] <= (busy[warp][lane] &
+                        ~(wb_mask[lane] ? warp_clear_mask[warp] : '0)) |
+                        (issue_mask[lane] ? warp_set_mask[warp] : '0);
+        end
     end
 
     //////////////////////////////////////////////////////////////////////
