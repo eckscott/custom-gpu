@@ -57,12 +57,13 @@ module project_top #(
     logic [3:0][31:0] resolve_pc;
     logic [4:0] wb_rd;
 
-    logic [3:0][3:0][31:0] thread_pc, next_pc;
-    logic [3:0][3:0] live, control_pending, eligible_lanes, group_mask;
+    logic [NUM_LANES-1:0][31:0] thread_pc [0:NUM_WARPS-1];
+    logic [3:0][3:0] live, control_pending, eligible_lanes, group_mask, group_mask_q;
+    logic [3:0] group_valid_q, warp_issued, warp_resolved;
     logic [3:0][3:0] issued_lanes, resolved_lanes;
     logic [3:0][1:0] pair_valid;
     logic [3:0][1:0][31:0] pair_pc;
-    logic [3:0][31:0] candidate_pc;
+    logic [3:0][31:0] candidate_pc, candidate_pc_q;
     logic [3:0] buffer_valid, next_buffer_valid, current_entry, ready_warps;
     logic [3:0] illegal, data_blocked;
 
@@ -72,7 +73,7 @@ module project_top #(
     logic [NUM_WARPS-1:0] bank_empty;
 
     // Each decoded buffer belongs to one warp and loads with its returning ROM word.
-    logic [3:0][31:0] buffer_pc, buffer_imm;
+    logic [3:0][31:0] buffer_pc, buffer_next_pc, buffer_imm;
     logic [3:0][4:0] buffer_rs1, buffer_rs2, buffer_rd;
     logic [3:0][3:0] buffer_alu_op;
     logic [3:0][2:0] buffer_branch_kind;
@@ -221,11 +222,27 @@ module project_top #(
         end
     end
 
-    // Fetch only for an empty buffer with eligible lanes and no outstanding tag.
+    // Capture the group from registered thread state. A state-changing edge
+    // invalidates that warp's snapshot until the updated state has been sampled.
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            candidate_pc_q <= '0;
+            group_mask_q <= '0;
+            group_valid_q <= '0;
+        end else begin
+            candidate_pc_q <= candidate_pc;
+            group_mask_q <= group_mask;
+            for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+                group_valid_q[warp] <= (|eligible_lanes[warp]) && !launch &&
+                                       !warp_issued[warp] && !warp_resolved[warp];
+        end
+    end
+
+    // Fetch only for an empty buffer with a current group and no outstanding tag.
     always_comb begin
         fetchable = '0;
         for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
-            fetchable[warp] = !buffer_valid[warp] && (|group_mask[warp]);
+            fetchable[warp] = !buffer_valid[warp] && group_valid_q[warp];
         if (fetch_pending)
             fetchable[fetch_tag_warp] = 1'b0;
     end
@@ -241,7 +258,7 @@ module project_top #(
         endcase
     end
 
-    assign fetch_pc = candidate_pc[fetch_warp];
+    assign fetch_pc = candidate_pc_q[fetch_warp];
     assign fetch_fire = run_enable && !(|illegal) && (|fetchable);
 
     // Synthesis initializes the shared instruction ROM from the assembled words.
@@ -408,13 +425,14 @@ module project_top #(
         endcase
     end
 
-    assign fill_matches = fetch_pending && (|group_mask[fetch_tag_warp]) &&
-                          fetch_tag_pc == candidate_pc[fetch_tag_warp];
+    assign fill_matches = fetch_pending && group_valid_q[fetch_tag_warp] &&
+                          fetch_tag_pc == candidate_pc_q[fetch_tag_warp];
 
     // Load the returning PC and decoded controls into the same warp buffer.
     always_ff @(posedge clk) begin
         if (rst) begin
             buffer_pc <= '0;
+            buffer_next_pc <= '0;
             buffer_legal <= '0;
             buffer_uses_rs1 <= '0;
             buffer_uses_rs2 <= '0;
@@ -436,6 +454,7 @@ module project_top #(
             buffer_is_ebreak <= '0;
         end else if (fill_matches) begin
             buffer_pc[fetch_tag_warp] <= fetch_tag_pc;
+            buffer_next_pc[fetch_tag_warp] <= fetch_tag_pc + 32'd4;
             buffer_legal[fetch_tag_warp] <= id_legal;
             buffer_uses_rs1[fetch_tag_warp] <= id_uses_rs1;
             buffer_uses_rs2[fetch_tag_warp] <= id_uses_rs2;
@@ -458,7 +477,8 @@ module project_top #(
         end
     end
 
-    // Discard a stale PC after a redirect and consume a buffer only on issue.
+    // If a fill coincides with a change to its warp, group_valid_q drops on that
+    // edge. The following cycle discards the buffered word before it can issue.
     always_comb begin
         next_buffer_valid = current_entry;
         if (issue_fire)
@@ -485,7 +505,7 @@ module project_top #(
         for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1) begin
             bank_empty[warp] = busy[warp] == '0;
             for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
-                if (group_mask[warp][lane] &&
+                if (group_mask_q[warp][lane] &&
                     ((buffer_uses_rs1[warp] && busy[warp][lane][buffer_rs1[warp]]) ||
                      (buffer_uses_rs2[warp] && busy[warp][lane][buffer_rs2[warp]]) ||
                      (buffer_writes_rd[warp] && busy[warp][lane][buffer_rd[warp]])))
@@ -499,10 +519,10 @@ module project_top #(
         illegal = '0;
         ready_warps = '0;
         for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1) begin
-            current_entry[warp] = buffer_valid[warp] && (|group_mask[warp]) &&
-                                  buffer_pc[warp] == candidate_pc[warp];
-            illegal[warp] = (|group_mask[warp]) && ((|candidate_pc[warp][1:0]) ||
-                            (candidate_pc[warp] >> 2) >= IMEM_WORDS ||
+            current_entry[warp] = buffer_valid[warp] && group_valid_q[warp] &&
+                                  buffer_pc[warp] == candidate_pc_q[warp];
+            illegal[warp] = group_valid_q[warp] && ((|candidate_pc_q[warp][1:0]) ||
+                            (candidate_pc_q[warp] >> 2) >= IMEM_WORDS ||
                             (current_entry[warp] && !buffer_legal[warp]));
             ready_warps[warp] = current_entry[warp] && !illegal[warp] &&
                                 !data_blocked[warp] &&
@@ -523,8 +543,8 @@ module project_top #(
     end
 
     assign issue_pc = buffer_pc[issue_warp];
-    assign sequential_pc = issue_pc + 32'd4;
-    assign issue_mask = group_mask[issue_warp];
+    assign sequential_pc = buffer_next_pc[issue_warp];
+    assign issue_mask = group_mask_q[issue_warp];
     assign issue_is_control = buffer_is_control[issue_warp];
     assign issue_is_ebreak = buffer_is_ebreak[issue_warp];
     assign issue_is_mem_instr = buffer_is_mem_instr[issue_warp];
@@ -542,31 +562,28 @@ module project_top #(
 
     // Apply issue and resolution to the captured warp and lane masks.
     always_comb begin
-        issued_lanes = '0;
-        resolved_lanes = '0;
-        if (issue_fire)
-            issued_lanes[issue_warp] = issue_mask;
-        if (resolve_valid)
-            resolved_lanes[ex_warp] = ex_mask;
-    end
-
-    // Active ordinary lanes advance at issue. EX supplies actual control targets.
-    always_comb begin
-        next_pc = thread_pc;
-        for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1) begin
-            if (issue_fire && issue_mask[lane] && !issue_is_control && !issue_is_ebreak)
-                next_pc[issue_warp][lane] = sequential_pc;
-            if (resolve_valid && ex_mask[lane])
-                next_pc[ex_warp][lane] = resolve_pc[lane];
+        for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1) begin
+            warp_issued[warp] = issue_fire && issue_warp == warp[1:0];
+            warp_resolved[warp] = resolve_valid && ex_warp == warp[1:0];
+            issued_lanes[warp] = warp_issued[warp] ? group_mask_q[warp] : '0;
+            resolved_lanes[warp] = warp_resolved[warp] ? ex_mask : '0;
         end
     end
 
-    // All threads start at PC zero and retain their individual next-to-issue PCs.
+    // Each lane advances on ordinary issue. An EX redirect has write priority.
     always_ff @(posedge clk) begin
-        if (rst)
-            thread_pc <= '0;
-        else
-            thread_pc <= next_pc;
+        if (rst) begin
+            for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+                thread_pc[warp] <= '0;
+        end else begin
+            for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+                for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
+                    if (resolved_lanes[warp][lane])
+                        thread_pc[warp][lane] <= resolve_pc[lane];
+                    else if (issued_lanes[warp][lane] && !buffer_is_control[warp] &&
+                             !buffer_is_ebreak[warp])
+                        thread_pc[warp][lane] <= sequential_pc;
+        end
     end
 
     // EBREAK removes only the issuing lanes from future PC groups.
