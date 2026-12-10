@@ -30,7 +30,6 @@ xelab.pb
 clockInfo.txt
 project_text.txt
 /simt-proc/build/ddr/
-/simt-proc/programs/*.mem
 
 # Local MIG output products and the generated Nexys 4 DDR example project
 /ip/mig_7series_0/
