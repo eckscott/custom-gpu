@@ -38,7 +38,9 @@ module project_top #(
     localparam NUM_LANES = 4;
     localparam logic [NUM_LANES-1:0][1:0] LANE_IDS = {2'd3, 2'd2, 2'd1, 2'd0};
 
-    typedef enum logic [1:0] {MEM_IDLE, SEND_WORD, WAIT_WORD, LOAD_WB} mem_state_t;
+    typedef enum logic [2:0] {
+        MEM_IDLE, CHECK_ADDRESSES, SEND_WORD, WAIT_WORD, LOAD_WB
+    } mem_state_t;
     typedef enum logic [2:0] {
         AXI_IDLE, AXI_WRITE, AXI_WRITE_ACK, AXI_READ, AXI_READ_ACK,
         AXI_RESPONSE, AXI_ERROR
@@ -48,11 +50,12 @@ module project_top #(
     (* ASYNC_REG = "TRUE" *) logic [3:0] reset_200;
     logic clk_200_src, clk_200, clk_feedback, locked, clk, rst, calibrated;
     logic init_done, launch, launched, run_enable, kernel_done, done;
-    logic core_fault, fault, ex_fault, ex_ready, pipeline_empty, mem_busy;
+    logic core_fault, fault, ex_ready, pipeline_empty, mem_busy;
+    logic issue_waits_for_check, check_targets, target_fault, address_fault;
     logic [1:0] mem_owner;
     logic [1:0] issue_warp, wb_warp;
     logic issue_fire, resolve_valid, wb_valid;
-    logic [31:0] issue_pc, sequential_pc;
+    logic [31:0] issue_pc;
     logic [3:0] issue_mask, wb_mask;
     logic [3:0][31:0] resolve_pc;
     logic [4:0] wb_rd;
@@ -60,7 +63,8 @@ module project_top #(
     logic [NUM_LANES-1:0][31:0] thread_pc [0:NUM_WARPS-1];
     logic [3:0][3:0] live, control_pending, eligible_lanes, group_mask, group_mask_q;
     logic [3:0] group_valid_q, warp_issued, warp_resolved;
-    logic [3:0][3:0] issued_lanes, resolved_lanes;
+    logic [3:0][3:0] issued_lanes, resolved_lanes, check_target_lanes;
+    logic [3:0] bad_target_warp;
     logic [3:0][1:0] pair_valid;
     logic [3:0][1:0][31:0] pair_pc;
     logic [3:0][31:0] candidate_pc, candidate_pc_q;
@@ -92,7 +96,7 @@ module project_top #(
     logic id_use_pc, id_use_imm, id_unsigned_compare;
     logic id_is_control, id_is_jal, id_is_jalr;
     logic id_is_store, id_is_mem_instr, id_is_ebreak;
-    logic issue_is_control, issue_is_ebreak, issue_writes_rd, issue_is_mem_instr;
+    logic issue_is_control, issue_writes_rd, issue_is_mem_instr;
     logic [4:0] issue_rd;
 
     (* rom_style = "block" *) logic [31:0] instruction_memory [0:IMEM_WORDS-1];
@@ -110,7 +114,7 @@ module project_top #(
     logic [1:0] ex_warp, mem_warp, normal_wb_warp;
     logic [3:0] ex_mask, mem_mask, normal_wb_mask;
     logic [4:0] ex_rd, mem_rd, normal_wb_rd;
-    logic [3:0] invalid_target, invalid_address, bank_write, load_word_enable;
+    logic [3:0] bad_pending_address, bank_write, load_word_enable;
     logic [6:0] init_addr, rs1_addr, rs2_addr, write_addr;
 
     // Only one load/store group owns DDR. Each lane holds its own address and data.
@@ -175,7 +179,7 @@ module project_top #(
     always_ff @(posedge clk) begin
         if (rst)
             core_fault <= 1'b0;
-        else if (run_enable && ((|illegal) || ex_fault))
+        else if (run_enable && ((|illegal) || target_fault || address_fault))
             core_fault <= 1'b1;
     end
 
@@ -234,7 +238,8 @@ module project_top #(
             group_mask_q <= group_mask;
             for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
                 group_valid_q[warp] <= (|eligible_lanes[warp]) && !launch &&
-                                       !warp_issued[warp] && !warp_resolved[warp];
+                                       !warp_issued[warp] && !warp_resolved[warp] &&
+                                       !bad_target_warp[warp];
         end
     end
 
@@ -543,14 +548,18 @@ module project_top #(
     end
 
     assign issue_pc = buffer_pc[issue_warp];
-    assign sequential_pc = buffer_next_pc[issue_warp];
     assign issue_mask = group_mask_q[issue_warp];
     assign issue_is_control = buffer_is_control[issue_warp];
-    assign issue_is_ebreak = buffer_is_ebreak[issue_warp];
     assign issue_is_mem_instr = buffer_is_mem_instr[issue_warp];
     assign issue_writes_rd = buffer_writes_rd[issue_warp];
     assign issue_rd = buffer_rd[issue_warp];
-    assign issue_fire = run_enable && !(|illegal) && ex_ready && (|ready_warps);
+
+    // Issue changes thread state immediately. Hold younger groups until all lanes
+    // of an older control or memory instruction have passed their registered check.
+    assign issue_waits_for_check = (ex_valid && (ex_is_control || ex_is_mem_instr)) ||
+                                  check_targets || mem_state == CHECK_ADDRESSES;
+    assign issue_fire = run_enable && !(|illegal) && !issue_waits_for_check &&
+                        ex_ready && (|ready_warps);
 
     // Move priority past the winner only when EX actually accepts its instruction.
     always_ff @(posedge clk) begin
@@ -582,7 +591,7 @@ module project_top #(
                         thread_pc[warp][lane] <= resolve_pc[lane];
                     else if (issued_lanes[warp][lane] && !buffer_is_control[warp] &&
                              !buffer_is_ebreak[warp])
-                        thread_pc[warp][lane] <= sequential_pc;
+                        thread_pc[warp][lane] <= buffer_next_pc[warp];
         end
     end
 
@@ -592,18 +601,44 @@ module project_top #(
             live <= '0;
         else if (launch)
             live <= '1;
-        else if (issue_is_ebreak)
-            live <= live & ~issued_lanes;
+        else
+            for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+                if (warp_issued[warp] && buffer_is_ebreak[warp])
+                    live[warp] <= live[warp] & ~issued_lanes[warp];
     end
 
-    // A control issue and a disjoint EX resolution can share an edge.
+    // Each warp marks its issued control lanes and clears its resolved lanes.
     always_ff @(posedge clk) begin
         if (rst)
             control_pending <= '0;
         else
-            control_pending <= (control_pending & ~resolved_lanes) |
-                               (issue_is_control ? issued_lanes : '0);
+            for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+                control_pending[warp] <= (control_pending[warp] & ~resolved_lanes[warp]) |
+                    (buffer_is_control[warp] ? issued_lanes[warp] : '0);
     end
+
+    // Mark the lanes whose resolved targets just entered their thread PC registers.
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            check_targets <= 1'b0;
+            check_target_lanes <= '0;
+        end else begin
+            check_targets <= resolve_valid;
+            check_target_lanes <= resolved_lanes;
+        end
+    end
+
+    // Check every resolved target, including lanes outside the new minimum-PC group.
+    always_comb begin
+        bad_target_warp = '0;
+        for (logic [31:0] warp = 0; warp < NUM_WARPS; warp = warp + 1)
+            for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
+                if (check_target_lanes[warp][lane] && ((|thread_pc[warp][lane][1:0]) ||
+                    (thread_pc[warp][lane] >> 2) >= IMEM_WORDS))
+                    bad_target_warp[warp] = 1'b1;
+    end
+
+    assign target_fault = |bad_target_warp;
 
     // Decode issue and writeback destinations for each warp independently.
     always_comb begin
@@ -655,8 +690,8 @@ module project_top #(
         .issue_unsigned_compare(buffer_unsigned_compare[issue_warp]),
         .issue_is_jal(buffer_is_jal[issue_warp]),
         .issue_is_jalr(buffer_is_jalr[issue_warp]),
-        .resolve_pc(resolve_pc), .invalid_target(invalid_target),
-        .invalid_address(invalid_address), .normal_mem_enable(normal_mem_enable),
+        .resolve_pc(resolve_pc), .invalid_target(), .invalid_address(),
+        .normal_mem_enable(normal_mem_enable),
         .normal_wb_enable(normal_wb_enable), .memory_start(memory_start),
         .pending_address(pending_address), .pending_store_data(pending_store_data),
         .load_word_enable(load_word_enable), .response_data(response_data),
@@ -687,10 +722,7 @@ module project_top #(
         end
     end
 
-    assign ex_fault = ex_valid &&
-                      ((ex_is_control && |(invalid_target & ex_mask)) ||
-                       (ex_is_mem_instr && |(invalid_address & ex_mask)));
-    assign ex_fire = ex_valid && !ex_fault && !fault &&
+    assign ex_fire = ex_valid && !fault &&
                      (ex_is_mem_instr ? mem_state == MEM_IDLE : mem_ready);
     assign ex_ready = !ex_valid || ex_fire;
     assign resolve_valid = ex_fire && ex_is_control;
@@ -704,6 +736,9 @@ module project_top #(
             mem_warp <= '0;
             mem_mask <= '0;
             mem_rd <= '0;
+        end else if (target_fault) begin
+            // Discard the failed control's link even if WB is backpressured.
+            mem_valid <= 1'b0;
         end else if (mem_ready) begin
             mem_valid <= normal_mem_enable;
             mem_warp <= ex_warp;
@@ -725,14 +760,16 @@ module project_top #(
             normal_wb_mask <= '0;
             normal_wb_rd <= '0;
         end else if (wb_ready) begin
-            normal_wb_valid <= mem_valid;
+            // Only a validated link may claim the architectural write port.
+            normal_wb_valid <= mem_valid && !target_fault;
             normal_wb_warp <= mem_warp;
             normal_wb_mask <= mem_mask;
             normal_wb_rd <= mem_rd;
         end
     end
 
-    assign wb_valid = load_wb_valid ? pending_rd != 0 : normal_grant;
+    assign wb_valid = (axi_state != AXI_ERROR) &&
+                      (load_wb_valid ? pending_rd != 0 : normal_grant);
     assign wb_warp = load_wb_valid ? pending_warp : normal_wb_warp;
     assign wb_mask = load_wb_valid ? pending_mask : normal_wb_mask;
     assign wb_rd = load_wb_valid ? pending_rd : normal_wb_rd;
@@ -744,6 +781,15 @@ module project_top #(
     //////////////////////////////////////////////////////////////////////
 
     assign memory_start = ex_fire && ex_is_mem_instr;
+
+    // Check alignment and the 27-bit DDR byte address range for the entire group.
+    always_comb begin
+        for (logic [31:0] lane = 0; lane < NUM_LANES; lane = lane + 1)
+            bad_pending_address[lane] = pending_mask[lane] &&
+                ((|pending_address[lane][1:0]) || (|pending_address[lane][31:27]));
+    end
+
+    assign address_fault = mem_state == CHECK_ADDRESSES && (|bad_pending_address);
 
     // Capture the reservation owner before EX hands the group to the memory FSM.
     always_ff @(posedge clk) begin
@@ -803,7 +849,8 @@ module project_top #(
     always_comb begin
         next_mem_state = mem_state;
         case (mem_state)
-            MEM_IDLE:  if (memory_start) next_mem_state = SEND_WORD;
+            MEM_IDLE: if (memory_start) next_mem_state = CHECK_ADDRESSES;
+            CHECK_ADDRESSES: if (!(|bad_pending_address)) next_mem_state = SEND_WORD;
             SEND_WORD: if (core_req_ready) next_mem_state = WAIT_WORD;
             WAIT_WORD: if (core_rsp) begin
                 if (|after_response)
