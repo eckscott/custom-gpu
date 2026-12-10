@@ -10,7 +10,7 @@ gen_bit: project.bit
 project.bit: check_image make_example
 	vivado -mode batch -source board/gen_bit.tcl -log project.log -nojournal -notrace
 
-sim_simt: check_image make_example
+sim_top: check_image make_example
 	vsim -c -modelsimini ../ip/modelsim.ini -l sim_simt.log \
 	    -do "do sim_simt.do; run -all; quit"
 
